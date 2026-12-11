@@ -1,0 +1,6 @@
+# ADR-0007: Platform Administrator surface is a separate API, identity store and database role
+Status: Recommended. Awaiting owner acknowledgement.
+Decision: Administrators live in their own tables, sessions and token space; a customer or owner token is never valid on `/admin/v1`, nor the reverse. `API_SURFACE=public|admin|all` selects which routes a process serves, and a process only needs the database credentials for its own surface. Administrators connect as `elan_platform`, which holds no privilege on any business table and cannot call tenant functions. Privileged operations are SECURITY DEFINER functions that re-check permission, session 2FA and (for high-impact actions) freshness inside the database. Routine access exposes owner identity and business status only; anything private requires a four-eyes, time-limited, justified grant that is audited in the platform trail and shown in the business's own trail (spec E.4-E.5).
+Alternatives: roles inside the one user table (one bug away from privilege mixing); a separate database (stronger, more operational cost, revisit at scale).
+Risk: `all` mode (default, used in tests and dev) runs both in one process; production should run them separately.
+Reversibility: medium.

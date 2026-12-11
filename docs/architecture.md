@@ -18,11 +18,12 @@ Status: baseline for Phase 0/1. Facts below describe what exists in code today; 
 
 | Module | Owns | State |
 |---|---|---|
-| `identity` | users, passwords, sessions, login lockout | implemented (owner email+password) |
+| `identity` | users, passwords, sessions, login lockout | implemented (email+password, email verification, TOTP 2FA, recovery, step-up) |
 | `tenancy` | legal businesses, memberships, roles, invitations, permission matrix | implemented |
 | `storefront` | storefronts (first tenant-owned aggregate) | create/read/update; lifecycle transitions not yet |
 | `audit` | append-only audit trail | implemented |
-| `catalogue`, `inventory`, `checkout`, `payments`, `fulfilment`, `pos`, `billing`, `crm`, `reporting`, `admin` | Phases 2-8 | not started |
+| `catalogue`, `inventory`, `checkout`, `payments`, `fulfilment`, `pos`, `billing`, `crm`, `reporting` | Phases 2-8 | not started |
+| `platform-admin` | administrator identity, 2FA, directory, suspension, exceptional access, platform audit | implemented (separate API surface and DB role, ADR-0007) |
 
 Rules: modules talk through their exported service functions; no module reads another module's tables
 directly except through the tenancy gate; external systems (payments, mail, couriers, WhatsApp) sit behind

@@ -3,7 +3,8 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import { AppError } from './platform/errors.js';
-import { registerRoutes } from './http/routes.js';
+import { registerPublicRoutes } from './http/routes.js';
+import { registerAdminRoutes } from './http/admin-routes.js';
 import type { AppDeps } from './http/types.js';
 
 const REQUEST_ID = /^[A-Za-z0-9-]{8,64}$/;
@@ -28,6 +29,7 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   });
 
   app.decorateRequest('auth', null);
+  app.decorateRequest('adminAuth', null);
   app.addHook('onSend', async (req, reply) => {
     reply.header('x-request-id', req.id);
     reply.header('cache-control', 'no-store');
@@ -59,6 +61,15 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
       .send({ error: { code: 'internal_error', message: 'Internal server error', requestId: req.id } });
   });
 
-  registerRoutes(app, deps);
+  // The public and admin surfaces are separate route sets that need DIFFERENT database credentials. In
+  // production they run as separate processes (API_SURFACE=public | admin); 'all' is for dev and tests.
+  if (config.API_SURFACE !== 'admin') {
+    if (!deps.db) throw new Error('The public API surface requires a database connection');
+    registerPublicRoutes(app, { config, db: deps.db, mailer: deps.mailer });
+  }
+  if (config.API_SURFACE !== 'public') {
+    if (!deps.platformDb) throw new Error('The admin API surface requires a platform database connection');
+    registerAdminRoutes(app, { config, platformDb: deps.platformDb, mailer: deps.mailer });
+  }
   return app;
 }

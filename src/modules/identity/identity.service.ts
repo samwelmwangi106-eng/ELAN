@@ -5,12 +5,12 @@ import { hashToken, newToken } from '../../platform/crypto.js';
 import { writeAudit } from '../audit/audit.js';
 import { burnPasswordCheck, hashPassword, passwordProblem, verifyPassword } from './passwords.js';
 import { badRequest } from '../../platform/errors.js';
+import { insertSession, recordAttempt, type RequestMeta } from './session.js';
+import { issueEmailVerification, type AccountDeps } from './account.service.js';
+import * as mfa from './mfa.service.js';
+import type { AuthInfo } from '../../http/types.js';
 
-export interface RequestMeta {
-  requestId: string;
-  ip: string | null;
-  userAgent: string | null;
-}
+export type { RequestMeta };
 
 interface LoginRow {
   id: string;
@@ -28,10 +28,11 @@ export interface UserView {
 }
 
 export async function registerUser(
-  db: Db,
+  deps: AccountDeps,
   input: { email: string; fullName: string; password: string },
   meta: RequestMeta,
 ): Promise<UserView> {
+  const { db } = deps;
   const problem = passwordProblem(input.password, input.email);
   if (problem) throw badRequest('weak_password', problem);
 
@@ -62,15 +63,20 @@ export async function registerUser(
       requestId: meta.requestId,
     }),
   );
+  await issueEmailVerification(deps, userId, input.email, meta.requestId);
   return { id: userId, email: input.email, fullName: input.fullName };
 }
 
+export type LoginResult =
+  | { kind: 'session'; token: string; expiresAt: Date; user: UserView }
+  | { kind: 'mfa_required'; challengeToken: string; expiresAt: Date };
+
 export async function login(
-  db: Db,
-  config: Config,
+  deps: AccountDeps,
   input: { email: string; password: string },
   meta: RequestMeta,
-): Promise<{ token: string; expiresAt: Date; user: UserView }> {
+): Promise<LoginResult> {
+  const { db, config } = deps;
   const user = await db.tx({}, async (c) => {
     const r = await c.query<LoginRow>('SELECT * FROM elan.find_user_for_login($1)', [input.email]);
     return r.rows[0] ?? null;
@@ -100,27 +106,43 @@ export async function login(
   }
 
   const ok = await verifyPassword(user.password_hash, input.password);
-  await db.tx({}, (c) =>
-    c.query('SELECT elan.record_login_attempt($1, $2, $3, make_interval(mins => $4))', [
-      user.id,
-      ok,
-      config.LOGIN_MAX_FAILURES,
-      config.LOGIN_LOCK_MINUTES,
-    ]),
-  );
   if (!ok) {
+    await db.tx({ userId: user.id }, (c) => recordAttempt(c, config, user.id, false));
     await auditFailure('bad_password', user.id);
     throw invalidCredentials();
   }
 
-  const { token, hash } = newToken();
-  const expiresAt = await db.tx({ userId: user.id }, async (c) => {
-    const r = await c.query<{ expires_at: Date }>(
-      `INSERT INTO sessions (user_id, token_hash, expires_at, ip, user_agent)
-       VALUES ($1, $2, now() + make_interval(hours => $3), $4, $5)
-       RETURNING expires_at`,
-      [user.id, hash, config.SESSION_ABSOLUTE_TTL_HOURS, meta.ip, meta.userAgent?.slice(0, 300) ?? null],
-    );
+  // Does this account require a second factor?
+  const mfaOn = await db.tx({ userId: user.id }, (c) => mfa.mfaEnabled(c, 'user', user.id));
+  if (mfaOn) {
+    // The failure counter is deliberately NOT reset by a correct password here: it is reset only when the
+    // second factor also succeeds, so password-then-wrong-code cycles cannot dodge the lockout.
+    const { token, hash } = newToken();
+    await db.tx({ userId: user.id }, async (c) => {
+      await c.query('SELECT elan.create_mfa_challenge($1, $2, make_interval(secs => $3))', [
+        user.id,
+        hash,
+        config.MFA_CHALLENGE_TTL_MINUTES * 60,
+      ]);
+      await writeAudit(c, {
+        action: 'auth.login_password_verified',
+        resourceType: 'session',
+        outcome: 'success',
+        actorUserId: user.id,
+        requestId: meta.requestId,
+        metadata: { mfaRequired: true },
+      });
+    });
+    return {
+      kind: 'mfa_required',
+      challengeToken: token,
+      expiresAt: new Date(Date.now() + config.MFA_CHALLENGE_TTL_MINUTES * 60_000),
+    };
+  }
+
+  const session = await db.tx({ userId: user.id }, async (c) => {
+    await recordAttempt(c, config, user.id, true);
+    const s = await insertSession(c, config, user.id, meta, { stepUp: false });
     await writeAudit(c, {
       action: 'auth.login',
       resourceType: 'session',
@@ -128,26 +150,38 @@ export async function login(
       actorUserId: user.id,
       requestId: meta.requestId,
     });
-    return r.rows[0]!.expires_at;
+    return s;
   });
 
-  return { token, expiresAt, user: { id: user.id, email: user.email, fullName: user.full_name } };
+  return {
+    kind: 'session',
+    ...session,
+    user: { id: user.id, email: user.email, fullName: user.full_name },
+  };
 }
 
-export async function authenticate(
-  db: Db,
-  config: Config,
-  token: string,
-): Promise<{ userId: string; sessionId: string }> {
+export async function authenticate(db: Db, config: Config, token: string): Promise<AuthInfo> {
   const row = await db.tx({}, async (c) => {
-    const r = await c.query<{ out_session_id: string; out_user_id: string }>(
-      'SELECT * FROM elan.authenticate_session($1, make_interval(hours => $2))',
-      [hashToken(token), config.SESSION_IDLE_TTL_HOURS],
-    );
+    const r = await c.query<{
+      out_session_id: string;
+      out_user_id: string;
+      out_step_up_age_seconds: number | null;
+      out_email_verified: boolean;
+      out_mfa_enabled: boolean;
+    }>('SELECT * FROM elan.authenticate_session($1, make_interval(hours => $2))', [
+      hashToken(token),
+      config.SESSION_IDLE_TTL_HOURS,
+    ]);
     return r.rows[0] ?? null;
   });
   if (!row) throw unauthenticated();
-  return { userId: row.out_user_id, sessionId: row.out_session_id };
+  return {
+    userId: row.out_user_id,
+    sessionId: row.out_session_id,
+    emailVerified: row.out_email_verified,
+    mfaEnabled: row.out_mfa_enabled,
+    stepUpAgeSeconds: row.out_step_up_age_seconds,
+  };
 }
 
 export async function logout(db: Db, userId: string, sessionId: string, requestId: string): Promise<void> {
@@ -251,6 +285,7 @@ export async function getMe(db: Db, userId: string) {
       email: user.email,
       fullName: user.full_name,
       emailVerified: user.email_verified_at !== null,
+      mfaEnabled: await mfa.mfaEnabled(c, 'user', userId),
       businesses: m.rows.map((r) => ({
         businessId: r.business_id as string,
         role: r.role as string,

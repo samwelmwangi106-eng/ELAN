@@ -15,7 +15,8 @@
     "lint": "eslint .",
     "test": "vitest run",
     "db:bootstrap": "tsx scripts/db-bootstrap.ts",
-    "db:migrate": "tsx scripts/db-migrate.ts"
+    "db:migrate": "tsx scripts/db-migrate.ts",
+    "admin:bootstrap": "tsx scripts/admin-bootstrap.ts"
   },
   "dependencies": {
     "@fastify/helmet": "^13.2.0",

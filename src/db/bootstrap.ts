@@ -6,19 +6,24 @@ export interface BootstrapOptions {
   dbName: string;
   ownerPassword: string;
   appPassword: string;
+  /** Password for elan_platform, the role used ONLY by the Platform Administrator API. */
+  platformPassword: string;
   /** Drop and recreate the database. Refuses unless explicitly set; used by the test harness. */
   recreate?: boolean;
 }
 
 const OWNER_ROLE = 'elan_owner';
 const APP_ROLE = 'elan_app';
+const PLATFORM_ROLE = 'elan_platform';
 
 /**
- * Idempotently creates the two database roles and the database.
+ * Idempotently creates the three database roles and the database.
  *
  *  - elan_owner: owns the schema; used only for migrations. Exempt from RLS (as table owner).
  *  - elan_app:   used by the running API. NOSUPERUSER, NOBYPASSRLS, owns nothing, so it is always
  *                subject to row-level security and can only do what migrations explicitly GRANT.
+ *  - elan_platform: used ONLY by the Platform Administrator API. Same restrictions as elan_app, and it is
+ *                granted NOTHING on business data: administrator privacy is enforced by the database.
  */
 export async function bootstrapDatabase(opts: BootstrapOptions): Promise<void> {
   const admin = new pg.Client({ connectionString: opts.adminUrl });
@@ -30,6 +35,7 @@ export async function bootstrapDatabase(opts: BootstrapOptions): Promise<void> {
     for (const [role, password] of [
       [OWNER_ROLE, opts.ownerPassword],
       [APP_ROLE, opts.appPassword],
+      [PLATFORM_ROLE, opts.platformPassword],
     ] as const) {
       const exists = await admin.query('SELECT 1 FROM pg_roles WHERE rolname = $1', [role]);
       const attrs = 'LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS NOREPLICATION';
@@ -51,6 +57,7 @@ export async function bootstrapDatabase(opts: BootstrapOptions): Promise<void> {
     }
     await admin.query(`REVOKE ALL ON DATABASE ${ident(opts.dbName)} FROM PUBLIC`);
     await admin.query(`GRANT CONNECT ON DATABASE ${ident(opts.dbName)} TO ${ident(APP_ROLE)}`);
+    await admin.query(`GRANT CONNECT ON DATABASE ${ident(opts.dbName)} TO ${ident(PLATFORM_ROLE)}`);
   } finally {
     await admin.end();
   }
@@ -63,6 +70,7 @@ export async function bootstrapDatabase(opts: BootstrapOptions): Promise<void> {
   try {
     await inDb.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
     await inDb.query(`GRANT USAGE ON SCHEMA public TO ${inDb.escapeIdentifier(APP_ROLE)}`);
+    await inDb.query(`GRANT USAGE ON SCHEMA public TO ${inDb.escapeIdentifier(PLATFORM_ROLE)}`);
   } finally {
     await inDb.end();
   }

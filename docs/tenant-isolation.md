@@ -40,7 +40,17 @@ attempt direct ids, modified parameters, mass assignment, same-owner cross-busin
 stolen invitations and concurrent interleaving. Mutation checks were run: disabling RLS, opening a policy,
 skipping the membership check, removing the audit trigger and widening column grants each made tests fail.
 
+## Platform-administrator privacy (Part E.5)
+
+The administrator role `elan_platform` holds no privilege on any business table and cannot call tenant
+functions such as `enter_business`; `tests/platform-admin.test.ts` checks this for every table, attempts raw
+queries as that role, and checks the reverse (`elan_app` has nothing on platform tables). A guard test fails
+if a new table is not classified as public-API or platform. Routine access is `elan.admin_directory` (owner
+identity and status only). Private data is reachable only through a four-eyes, time-limited, justified grant,
+audited in the platform trail and in the business's own trail. Mutation checks are listed in
+`docs/phase-1-report.md`.
+
 ## Not yet covered
 
-Platform-administrator privacy (Part E.5), customer-facing cross-seller reads, and tenant tables beyond
-storefronts must each get the same treatment when built.
+Customer-facing cross-seller reads and tenant tables beyond storefronts must each get the same treatment
+when built.

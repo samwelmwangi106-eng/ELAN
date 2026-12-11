@@ -24,3 +24,20 @@ export class ConsoleMailer implements Mailer {
     console.log(`[dev mail] to=${message.to} subject=${message.subject}\n${message.text}`);
   }
 }
+
+/**
+ * Sends a message without ever failing the request that triggered it: the account change has already been
+ * committed, and the person can ask for the email again. Failures are logged, never swallowed silently.
+ * (A transactional outbox with retries is planned; see docs/phase-1-report.md.)
+ */
+export async function sendSafely(
+  mailer: Mailer,
+  message: MailMessage,
+  log: { error: (obj: unknown, msg?: string) => void },
+): Promise<void> {
+  try {
+    await mailer.send(message);
+  } catch (err) {
+    log.error({ err, to: 'redacted' }, 'failed to send email');
+  }
+}

@@ -1,11 +1,16 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { unauthenticated, notFound } from '../platform/errors.js';
+import { emailNotVerified, unauthenticated, notFound } from '../platform/errors.js';
+import { SecretBox } from '../platform/secretbox.js';
 import { emailSchema, parse, uuidParam } from '../platform/validation.js';
-import type { AppDeps } from './types.js';
+import type { Config } from '../config.js';
+import type { Db } from '../db/client.js';
+import type { Mailer } from '../platform/mailer.js';
 import * as identity from '../modules/identity/identity.service.js';
+import * as account from '../modules/identity/account.service.js';
 import * as tenancy from '../modules/tenancy/tenancy.service.js';
 import * as storefronts from '../modules/storefront/storefront.service.js';
+import type { Actor } from '../modules/tenancy/context.js';
 
 // Stricter per-IP limit for credential-style endpoints. Ignored when the rate-limit plugin is not
 // registered (RATE_LIMIT_ENABLED=false, used by most tests).
@@ -17,8 +22,25 @@ const meta = (req: FastifyRequest): identity.RequestMeta => ({
   userAgent: (req.headers['user-agent'] as string | undefined) ?? null,
 });
 
-export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
+export interface PublicDeps {
+  config: Config;
+  db: Db;
+  mailer: Mailer;
+}
+
+const tokenField = z.string().min(20).max(100);
+const codeField = z.string().trim().min(6).max(16);
+
+export function registerPublicRoutes(app: FastifyInstance, deps: PublicDeps): void {
   const { db, config, mailer } = deps;
+  const box = SecretBox.fromBase64(config.MFA_ENCRYPTION_KEY);
+  const accountDeps = (req: FastifyRequest): account.AccountDeps => ({
+    db,
+    config,
+    mailer,
+    mfa: { box, issuer: config.MFA_ISSUER },
+    log: req.log,
+  });
 
   /** Bearer-token authentication. Attaches request.auth or throws 401. */
   const requireAuth = async (req: FastifyRequest): Promise<void> => {
@@ -27,8 +49,22 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
     if (!match) throw unauthenticated();
     req.auth = await identity.authenticate(db, config, match[1]!);
   };
-  const actorOf = (req: FastifyRequest) => ({ userId: req.auth!.userId, requestId: req.id });
+  /** Authenticated AND email verified: required before creating or joining a legal business. */
+  const requireVerified = async (req: FastifyRequest): Promise<void> => {
+    await requireAuth(req);
+    if (!req.auth!.emailVerified) throw emailNotVerified();
+  };
+  const actorOf = (req: FastifyRequest): Actor => ({
+    userId: req.auth!.userId,
+    requestId: req.id,
+    security: {
+      mfaEnabled: req.auth!.mfaEnabled,
+      stepUpAgeSeconds: req.auth!.stepUpAgeSeconds,
+      stepUpTtlSeconds: config.STEP_UP_TTL_MINUTES * 60,
+    },
+  });
   const authed = { preHandler: requireAuth };
+  const verified = { preHandler: requireVerified };
 
   // --- health -----------------------------------------------------------
   app.get('/health', async () => ({ status: 'ok' }));
@@ -49,15 +85,25 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   });
   app.post('/v1/auth/register', { config: authLimit() }, async (req, reply) => {
     const body = parse(registerBody, req.body);
-    const user = await identity.registerUser(db, body, meta(req));
+    const user = await identity.registerUser(accountDeps(req), body, meta(req));
     return reply.code(201).send({ user });
   });
 
   const loginBody = z.strictObject({ email: emailSchema, password: z.string().min(1).max(128) });
   app.post('/v1/auth/login', { config: authLimit() }, async (req) => {
     const body = parse(loginBody, req.body);
-    const { token, expiresAt, user } = await identity.login(db, config, body, meta(req));
-    return { token, expiresAt, user };
+    const r = await identity.login(accountDeps(req), body, meta(req));
+    if (r.kind === 'mfa_required') {
+      return { mfaRequired: true, challengeToken: r.challengeToken, expiresAt: r.expiresAt };
+    }
+    return { token: r.token, expiresAt: r.expiresAt, user: r.user };
+  });
+
+  const loginMfaBody = z.strictObject({ challengeToken: tokenField, code: codeField });
+  app.post('/v1/auth/login/mfa', { config: authLimit() }, async (req) => {
+    const body = parse(loginMfaBody, req.body);
+    const r = await account.loginWithMfa(accountDeps(req), body, meta(req));
+    return { token: r.token, expiresAt: r.expiresAt };
   });
 
   app.post('/v1/auth/logout', authed, async (req, reply) => {
@@ -68,6 +114,55 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   app.post('/v1/auth/logout-others', authed, async (req) => ({
     revoked: await identity.logoutOtherSessions(db, req.auth!.userId, req.auth!.sessionId, req.id),
   }));
+
+  // --- email verification -------------------------------------------------
+  app.post('/v1/auth/email/verify', { config: authLimit() }, async (req, reply) => {
+    const body = parse(z.strictObject({ token: tokenField }), req.body);
+    await account.verifyEmail(accountDeps(req), body.token);
+    return reply.code(200).send({ verified: true });
+  });
+  app.post('/v1/auth/email/resend', { ...authed, config: authLimit() }, async (req) =>
+    account.resendEmailVerification(accountDeps(req), req.auth!.userId, req.id),
+  );
+
+  // --- password recovery --------------------------------------------------
+  app.post('/v1/auth/password/forgot', { config: authLimit() }, async (req, reply) => {
+    const body = parse(z.strictObject({ email: emailSchema }), req.body);
+    await account.requestPasswordReset(accountDeps(req), body.email);
+    // Always the same answer, whether or not the address is registered.
+    return reply.code(202).send({ accepted: true });
+  });
+  app.post('/v1/auth/password/reset', { config: authLimit() }, async (req, reply) => {
+    const body = parse(
+      z.strictObject({ token: tokenField, newPassword: z.string().max(128), mfaCode: codeField.optional() }),
+      req.body,
+    );
+    await account.resetPassword(accountDeps(req), body, req.id);
+    return reply.code(200).send({ reset: true });
+  });
+
+  // --- two-factor authentication -------------------------------------------
+  app.post('/v1/auth/mfa/enroll', { ...verified, config: authLimit() }, async (req) => {
+    const body = parse(z.strictObject({ password: z.string().min(1).max(128) }), req.body);
+    return account.startMfaEnrollment(accountDeps(req), req.auth!.userId, body.password, req.id);
+  });
+  app.post('/v1/auth/mfa/confirm', { ...authed, config: authLimit() }, async (req) => {
+    const body = parse(z.strictObject({ code: codeField }), req.body);
+    return account.confirmMfaEnrollment(accountDeps(req), req.auth!, body.code, req.id);
+  });
+  app.post('/v1/auth/mfa/disable', { ...authed, config: authLimit() }, async (req) => {
+    const body = parse(z.strictObject({ password: z.string().min(1).max(128), code: codeField }), req.body);
+    return account.disableMfa(accountDeps(req), req.auth!, body.password, body.code, req.id);
+  });
+  app.post('/v1/auth/mfa/recovery-codes', { ...authed, config: authLimit() }, async (req) => {
+    const body = parse(z.strictObject({ code: codeField }), req.body);
+    return { recoveryCodes: await account.regenerateRecoveryCodes(accountDeps(req), req.auth!.userId, body.code, req.id) };
+  });
+  app.post('/v1/auth/step-up', { ...authed, config: authLimit() }, async (req, reply) => {
+    const body = parse(z.strictObject({ code: codeField }), req.body);
+    await account.stepUp(accountDeps(req), req.auth!, body.code, req.id);
+    return reply.code(204).send();
+  });
 
   app.get('/v1/me', authed, async (req) => identity.getMe(db, req.auth!.userId));
 
@@ -93,7 +188,7 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
       .regex(/^[A-Z]{2}$/)
       .default('KE'),
   });
-  app.post('/v1/businesses', authed, async (req, reply) => {
+  app.post('/v1/businesses', verified, async (req, reply) => {
     const body = parse(createBusinessBody, req.body);
     return reply.code(201).send({ business: await tenancy.createBusiness(db, actorOf(req), body) });
   });
@@ -125,14 +220,14 @@ export function registerRoutes(app: FastifyInstance, deps: AppDeps): void {
   }));
 
   const inviteBody = z.strictObject({ email: emailSchema, role: z.enum(['admin', 'staff']) });
-  app.post<BizParams>('/v1/businesses/:businessId/invitations', authed, async (req, reply) => {
+  app.post<BizParams>('/v1/businesses/:businessId/invitations', verified, async (req, reply) => {
     const body = parse(inviteBody, req.body);
     const invitation = await tenancy.inviteMember(db, config, mailer, actorOf(req), req.params.businessId, body);
     return reply.code(201).send({ invitation });
   });
 
   const acceptBody = z.strictObject({ token: z.string().min(20).max(100) });
-  app.post('/v1/invitations/accept', { ...authed, config: authLimit() }, async (req) => {
+  app.post('/v1/invitations/accept', { ...verified, config: authLimit() }, async (req) => {
     const body = parse(acceptBody, req.body);
     return tenancy.acceptInvitation(db, actorOf(req), body.token);
   });

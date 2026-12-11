@@ -1,13 +1,14 @@
 import type pg from 'pg';
 import type { Db } from '../../db/client.js';
-import { DbError, forbidden, notFound, pgCode } from '../../platform/errors.js';
+import { DbError, forbidden, mfaEnrollmentRequired, notFound, pgCode, stepUpRequired } from '../../platform/errors.js';
 import { writeAudit } from '../audit/audit.js';
 import { uuidParam } from '../../platform/validation.js';
-import { can, type Permission, type Role } from './permissions.js';
+import { can, sensitiveGate, type Permission, type Role, type SecurityState } from './permissions.js';
 
 export interface Actor {
   userId: string;
   requestId: string;
+  security: SecurityState;
 }
 
 /**
@@ -16,6 +17,8 @@ export interface Actor {
  *  1. Enters the business via elan.enter_business(): the database itself verifies an active
  *     membership. A non-member gets 404 (not 403), so business ids cannot be probed.
  *  2. Checks the role's permission on the backend; a denial is audited and returns 403.
+ *  2b. For sensitive permissions, additionally requires 2FA to be enabled and a recent second-factor
+ *     proof (step-up). One gate here means no future route can forget it.
  *  3. Runs fn inside the same transaction, with row-level security confined to that business.
  */
 export async function withBusiness<T>(
@@ -42,9 +45,24 @@ export async function withBusiness<T>(
         });
         return { denied: true as const };
       }
-      return { denied: false as const, value: await fn(client, { businessId, role }) };
+      const gate = sensitiveGate(permission, actor.security);
+      if (gate) {
+        await writeAudit(client, {
+          businessId,
+          actorUserId: actor.userId,
+          action: 'step_up.required',
+          resourceType: 'permission',
+          resourceId: permission,
+          outcome: 'denied',
+          requestId: actor.requestId,
+          metadata: { reason: gate },
+        });
+        return { denied: false as const, gate };
+      }
+      return { denied: false as const, gate: null, value: await fn(client, { businessId, role }) };
     });
     if (outcome.denied) throw forbidden();
+    if (outcome.gate) throw outcome.gate === 'mfa_enrollment_required' ? mfaEnrollmentRequired() : stepUpRequired();
     return outcome.value;
   } catch (err) {
     if (pgCode(err) === DbError.NotAMember) {

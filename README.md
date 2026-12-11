@@ -13,9 +13,10 @@ Requirements: Node 22+, PostgreSQL 16.
 ```bash
 npm ci
 cp .env.example .env            # edit the passwords
-npm run db:bootstrap            # creates roles elan_owner / elan_app and the database
+npm run db:bootstrap            # creates roles elan_owner / elan_app / elan_platform and the database
 npm run db:migrate              # applies db/migrations as elan_owner
 npm run dev                     # API on :3000
+npm run admin:bootstrap -- you@example.com   # one-time first Platform Administrator invitation (no HTTP route)
 ```
 
 ## Test

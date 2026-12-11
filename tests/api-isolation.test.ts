@@ -26,7 +26,7 @@ beforeAll(async () => {
   owner = new pg.Client({ connectionString: OWNER_URL });
   await owner.connect();
 
-  [alice, bob, carol, dave] = await Promise.all([api.signUp('alice'), api.signUp('bob'), api.signUp('carol'), api.signUp('dave')]);
+  [alice, bob, carol, dave] = await Promise.all([api.signUp('alice', { mfa: true }), api.signUp('bob'), api.signUp('carol'), api.signUp('dave')]);
   bizA = await api.createBusiness(alice, 'Alice Traders Ltd');
   bizB = await api.createBusiness(bob, 'Bob Electronics Ltd');
   bizX = await api.createBusiness(dave, 'Dave Fashion Ltd');

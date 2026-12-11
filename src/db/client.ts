@@ -6,6 +6,14 @@ export interface TxContext {
   userId?: string;
   /** Enter this business (requires userId). Throws SQLSTATE EL001 if the user is not an active member. */
   businessId?: string;
+  /** Platform administrator (admin surface only). Sets elan.admin_id for the transaction. */
+  adminId?: string;
+  /** The administrator's session. Privileged database functions verify ITS second-factor state. */
+  adminSessionId?: string;
+  /** How recent a second-factor proof must be for high-impact administrator actions. */
+  adminFreshMinutes?: number;
+  /** Correlation id recorded on platform audit events written by the database. */
+  requestId?: string;
 }
 
 export interface TxInfo {
@@ -31,6 +39,12 @@ export class Db {
       if (ctx.userId) {
         await client.query("SELECT set_config('elan.user_id', $1, true)", [ctx.userId]);
       }
+      if (ctx.adminId) await client.query("SELECT set_config('elan.admin_id', $1, true)", [ctx.adminId]);
+      if (ctx.adminSessionId) await client.query("SELECT set_config('elan.admin_session_id', $1, true)", [ctx.adminSessionId]);
+      if (ctx.adminFreshMinutes !== undefined) {
+        await client.query("SELECT set_config('elan.admin_fresh_minutes', $1, true)", [String(ctx.adminFreshMinutes)]);
+      }
+      if (ctx.requestId) await client.query("SELECT set_config('elan.request_id', $1, true)", [ctx.requestId.slice(0, 64)]);
       let role: Role | null = null;
       if (ctx.businessId) {
         if (!ctx.userId) throw new Error('A business context requires an authenticated user');
